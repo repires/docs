@@ -88,26 +88,16 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      - name: Push to GHCR & update index
+      - name: Push to GHCR and update index
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          FLATPAK_INDEX_TOKEN: ${{ secrets.FLATPAK_INDEX_TOKEN }}
         run: |
           echo "${{ env.GITHUB_TOKEN }}" | skopeo login ghcr.io -u "${{ github.actor }}" --password-stdin
-          git clone --depth 1 \
-            https://github.com/tuna-os/docs.git \
-            index-repo
-          # Use header-based auth so the token never lands in the remote URL
-          # (avoids leaks via .git/config, `git remote -v`, and process listings).
-          git -C index-repo config --local http.extraheader \
-            "AUTHORIZATION: basic $(printf 'x-access-token:%s' "$FLATPAK_INDEX_TOKEN" | base64 -w0)"
-          pip install requests
-
+          git clone --depth 1 https://github.com/tuna-os/docs.git index-repo
           for dir in artifacts/*/; do
             app=$(basename "$dir")
             echo "=== Publishing $app ==="
             skopeo copy "oci:${dir}" "docker://${REGISTRY}/${app}:latest" || true
-
             python3 .github/scripts/update-index.py \
               --oci-dir "${dir}" \
               --index-file index-repo/static/flatpak/index/static \
@@ -115,13 +105,36 @@ jobs:
               --tags latest || true
           done
 
-          cd index-repo
+      - name: Publish validated index
+        working-directory: index-repo
+        env:
+          FLATPAK_INDEX_DEPLOY_KEY: ${{ secrets.FLATPAK_INDEX_DEPLOY_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$FLATPAK_INDEX_DEPLOY_KEY" ]; then
+            echo "::error::FLATPAK_INDEX_DEPLOY_KEY is not available to ${GITHUB_REPOSITORY}" >&2
+            exit 1
+          fi
+          keydir="$(mktemp -d)"
+          trap 'rm -rf "$keydir"' EXIT
+          (umask 077; printf '%s\n' "$FLATPAK_INDEX_DEPLOY_KEY" > "$keydir/deploy_key")
+          # github.com's published host keys (https://api.github.com/meta, ssh_keys).
+          printf 'github.com %s\n' \
+            "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOMqqnkVzrm0SdG6UOoqKLsabgH5C9okWi0dh2l9GKJl" \
+            "ecdsa-sha2-nistp256 AAAAE2VjZHNhLXNoYTItbmlzdHAyNTYAAAAIbmlzdHAyNTYAAABBBEmKSENjQEezOmxkZMy7opKgwFB9nkt5YRrYMjNuG5N87uRgg6CLrbo5wAdT/y6v0mKV0U2w0WZ2YB/++Tpockg=" \
+            > "$keydir/known_hosts"
+          export GIT_SSH_COMMAND="ssh -i $keydir/deploy_key -o IdentitiesOnly=yes -o StrictHostKeyChecking=yes -o UserKnownHostsFile=$keydir/known_hosts"
+          git remote set-url --push origin git@github.com:tuna-os/docs.git
           git config user.name "github-actions[bot]"
           git config user.email "github-actions[bot]@users.noreply.github.com"
-          git add static/flatpak/index/static
+
+          git add static/flatpak/index/static static/flatpak/icons
           if git diff --cached --quiet; then
             echo "No index changes"
           else
-            git commit -m "chore(flatpak): update OCI index from centralized builder"
-            git push origin main
+            git commit -m "chore(flatpak): update OCI index from centralized builder" \
+              -m "$(printf 'Source-Repository: %s\nSource-Workflow: %s\nSource-Run: %s' \
+                "$GITHUB_REPOSITORY" "$GITHUB_WORKFLOW_REF" \
+                "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/attempts/${GITHUB_RUN_ATTEMPT}")"
+            git push origin HEAD:main
           fi
